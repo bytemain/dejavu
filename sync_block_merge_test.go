@@ -18,6 +18,7 @@ package dejavu
 
 import (
 	"errors"
+	"github.com/siyuan-note/dejavu/symerge"
 	"os"
 	"path/filepath"
 	"strings"
@@ -364,4 +365,37 @@ func TestSyncBlockMergeInterruptedBeforePublishKeepsBothEdits(t *testing.T) {
 	requireSyncText(t, b, blockMergeTestPath, want)
 	syncBlockMergeTestRepo(t, a)
 	requireSyncText(t, a, blockMergeTestPath, want)
+}
+
+// 合并结果已写入数据目录但尚未索引时进程中断：重启后它只是一次普通的本地修改，再次同步不丢任何一侧的编辑。
+func TestSyncBlockMergeCrashAfterWriteKeepsBothEdits(t *testing.T) {
+	baseDoc := blockMergeTestDoc("b1:one", "b2:two", "b3:three")
+	a, b := newBlockMergeTestRepos(t, baseDoc)
+	cloudDoc := blockMergeTestDoc("b1:one from a", "b2:two", "b3:three")
+	localDoc := blockMergeTestDoc("b1:one", "b2:two", "b3:three from b")
+	writeAssetTestFile(t, a, blockMergeTestPath, cloudDoc, 3)
+	writeAssetTestFile(t, b, blockMergeTestPath, localDoc, 4)
+	syncBlockMergeTestRepo(t, a)
+	if _, err := b.Index("edit", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟 writeBlockMerge 完成后、索引之前中断
+	merged, lossy, ok := symerge.Merge([]byte(baseDoc), []byte(localDoc), []byte(cloudDoc))
+	if !ok || lossy {
+		t.Fatalf("merge: ok=%v lossy=%v", ok, lossy)
+	}
+	writeAssetTestFile(t, b, blockMergeTestPath, string(merged), 5)
+
+	syncBlockMergeTestRepo(t, b)
+	want := blockMergeTestDoc("b1:one from a", "b2:two", "b3:three from b")
+	requireSyncText(t, b, blockMergeTestPath, want)
+	// 云端版本仍可从同步历史找回
+	requireBlockMergeTestHistory(t, b, cloudDoc)
+
+	syncBlockMergeTestRepo(t, a)
+	requireSyncText(t, a, blockMergeTestPath, want)
+	if result := syncBlockMergeTestRepo(t, b); result.DataChanged() {
+		t.Fatalf("document did not settle after recovery: %+v", result)
+	}
 }

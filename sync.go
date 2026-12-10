@@ -60,6 +60,8 @@ type MergeResult struct {
 
 	UpsertPetals []string // storage/petal/petals.json 中变更的插件，在思源中计算并填充
 	RemovePetals []string // storage/petal/petals.json 中删除的插件，在思源中计算并填充
+
+	blockMerges map[string]*syncBlockMerge // 本次同步已按块合并的文档，仅同步内部使用
 }
 
 // ConflictCount 返回逻辑冲突数量，并兼容尚未填充结构化详情的同步方式。
@@ -455,7 +457,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		}
 
 		decision := decideSyncFile(versions)
-		if ConflictTypeLocalUpsertCloudUpsert == decision.ConflictType &&
+		if merged, ok := mergeResult.blockMergedDecision(versions); ok {
+			// 本地版本已经是按块合并的结果
+			decision = merged
+		} else if ConflictTypeLocalUpsertCloudUpsert == decision.ConflictType &&
 			repo.ignoreLocalUpsert(versions.Local, versions.Base, nowStr, context) {
 			// 本地仅变更了折叠属性，使用云端内容进行合并
 			decision = syncFileDecision{Winner: syncFileWinnerCloud, HistoryFile: versions.Local}
@@ -557,6 +562,20 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		if fresh.ID != latest.ID {
 			next := &MergeResult{Time: mergeResult.Time}
 			err = repo.sync0(context, base, cloudLatest, fresh, next, trafficStat, true)
+			*mergeResult = *next
+			return
+		}
+	}
+
+	if 0 == len(downloadPaths.targets) && 0 == len(baseDownloadPaths.targets) {
+		// 本地和云端都修改过的文档按块合并，合并结果落盘并索引后基于新索引重新计算同步合并。
+		merged, merges, mergeErr := repo.blockMergeConflicts(mergeResult, context)
+		if nil != mergeErr {
+			return mergeErr
+		}
+		if nil != merged {
+			next := &MergeResult{Time: mergeResult.Time, blockMerges: merges}
+			err = repo.sync0(context, base, cloudLatest, merged, next, trafficStat, true)
 			*mergeResult = *next
 			return
 		}
